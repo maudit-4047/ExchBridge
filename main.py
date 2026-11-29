@@ -332,7 +332,7 @@ def _resolve_mailbox_impersonation(src_email: str, tgt_email: str, global_flag: 
             return True
     return False
 
-def process_batch_list(engine, discovery, accounts_list, include_archive_flag, dry_run, delta_mode=False, use_old_method=False, concurrency=1, use_impersonation=False, impersonate_users=None, check_licensing=False, backfill_mode=False, verify_missing=False):
+def process_batch_list(engine, discovery, accounts_list, include_archive_flag, dry_run, delta_mode=False, use_old_method=False, concurrency=1, use_impersonation=False, impersonate_users=None, check_licensing=False, backfill_mode=False, verify_missing=False, sent_dates_only=False):
     import queue
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -410,7 +410,7 @@ def process_batch_list(engine, discovery, accounts_list, include_archive_flag, d
 
     def _run_task(task_info, slot=None):
         if backfill_mode:
-            engine.backfill_extras(**task_info, slot_position=slot)
+            engine.backfill_extras(**task_info, slot_position=slot, sent_dates_only=sent_dates_only)
         else:
             engine.migrate_user(**task_info, slot_position=slot)
 
@@ -497,7 +497,8 @@ def main():
 
     # Backfill Extras (No email re-upload) & Isolated Purge/Reset
     parser.add_argument("--verify-missing", action="store_true", help="Scan live M365 Primary + Online Archive non-draft emails first and re-upload any Exchange emails missing from M365 even if previously recorded in SQLite")
-    parser.add_argument("--backfill-extras", action="store_true", help="Backfill Master Category colors, Calendar/Contact categories + recurrence + subfolders, Tasks, Notes, and Inbox Rules without re-uploading emails")
+    parser.add_argument("--backfill-extras", action="store_true", help="Backfill Master Category colors, Calendar/Contact categories + recurrence + subfolders, Tasks, Notes, Inbox Rules, and Sent Items timestamps without re-uploading emails")
+    parser.add_argument("--fix-sent-dates", action="store_true", help="Repair Sent Items timestamps (MAPI 0x0E06/0x0039) on already-migrated M365 mailboxes without re-uploading emails")
     parser.add_argument("--purge-m365", action="store_true", help="Purge M365 mailbox and reset local SQLite DB (uses --m365-email-delete and optional --matching-local-db-purge; add --archive-only to keep Primary intact)")
     parser.add_argument("--m365-email-delete", "--m365-emal-delete", dest="m365_email_delete", type=str, help="Single target M365 mailbox email or GUID to purge (exclusive to --purge-m365; never overlaps --source/--target)")
     parser.add_argument("--matching-local-db-purge", type=str, help="Optional on-prem email or local DB filename/path to match and reset in local SQLite DB alongside --purge-m365")
@@ -862,8 +863,9 @@ def main():
                 use_impersonation=args.impersonation,
                 impersonate_users=args.impersonate_users,
                 check_licensing=args.check_licensing,
-                backfill_mode=args.backfill_extras,
-                verify_missing=args.verify_missing
+                backfill_mode=bool(args.backfill_extras or args.fix_sent_dates),
+                verify_missing=args.verify_missing,
+                sent_dates_only=bool(args.fix_sent_dates and not args.backfill_extras),
             )
             return
 
@@ -888,7 +890,7 @@ def main():
             args.impersonate_users,
         )
 
-        if args.backfill_extras:
+        if args.backfill_extras or args.fix_sent_dates:
             engine.backfill_extras(
                 source_email=args.source,
                 target_email=match["primary_smtp"],
@@ -896,7 +898,8 @@ def main():
                 display_name=match["display_name"],
                 dry_run=args.dry_run,
                 slot_position=None,
-                use_impersonation=single_imp
+                use_impersonation=single_imp,
+                sent_dates_only=bool(args.fix_sent_dates and not args.backfill_extras),
             )
             return
 
@@ -934,8 +937,9 @@ def main():
             use_impersonation=args.impersonation,
             impersonate_users=args.impersonate_users,
             check_licensing=args.check_licensing,
-            backfill_mode=args.backfill_extras,
-            verify_missing=args.verify_missing
+            backfill_mode=bool(args.backfill_extras or args.fix_sent_dates),
+            verify_missing=args.verify_missing,
+            sent_dates_only=bool(args.fix_sent_dates and not args.backfill_extras),
         )
 
     # CSV Batch
@@ -957,8 +961,9 @@ def main():
             use_impersonation=args.impersonation,
             impersonate_users=args.impersonate_users,
             check_licensing=args.check_licensing,
-            backfill_mode=args.backfill_extras,
-            verify_missing=args.verify_missing
+            backfill_mode=bool(args.backfill_extras or args.fix_sent_dates),
+            verify_missing=args.verify_missing,
+            sent_dates_only=bool(args.fix_sent_dates and not args.backfill_extras),
         )
 
     else:

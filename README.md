@@ -131,7 +131,8 @@ python main.py --test-connection
 | `--workers <N>` | Parallel upload worker threads per mailbox (overrides `WORKERS_PER_MAILBOX` in `.env`). |
 | `--delta` | Delta Sync: only syncs items received since the last run and retries failed items. |
 | `--verify-missing` | Scans live M365 Primary + Online Archive non-draft emails first and re-uploads any Exchange emails missing from M365, even if marked `done` in SQLite. |
-| `--backfill-extras` | Backfills Master Category colors, Calendar/Contact categories, recurrence, subfolders, Tasks, Notes, and Inbox Rules without re-uploading emails. |
+| `--backfill-extras` | Backfills Master Category colors, Calendar/Contact categories, recurrence, subfolders, Tasks, Notes, Inbox Rules, and Sent Items timestamps without re-uploading emails. |
+| `--fix-sent-dates` | Repairs Sent Items timestamps (`SystemTime 0x0E06`/`0x0039`) on already-migrated M365 mailboxes (Primary + Online Archive) without re-uploading emails. |
 | `--old-method` | Forces legacy Graph JSON message reconstruction instead of Graph Beta `importMime`. |
 | `--dry-run` | Simulates the operation without writing or deleting in M365. |
 | `--impersonation` | Connects to on-premises Exchange via EWS `ApplicationImpersonation` instead of Delegate access. |

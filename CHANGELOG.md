@@ -4,6 +4,16 @@ All changes to the migration engine are tracked here with timestamps, affected f
 
 ---
 
+## [v1.6.21] - 2026-11-29 16:34
+### Sent Items Timestamp Preservation & In-Place Date Repair (`graph/messages.py`, `core/migrator.py`, `main.py`)
+- **Why Added:** Graph `/beta` `importMime` preserves `Received:` transport headers on Inbox mail, but Sent Items lack `Received:` headers (only `Date:`), causing M365 to stamp migration time on `sentDateTime`/`receivedDateTime`.
+- **Changes:**
+  - Updated `MessageManager.import_mime_direct()` to check created message timestamps and `PATCH` MAPI `SystemTime 0x0E06` (delivery time) & `0x0039` (client submit time) with the original EWS sent/received UTC timestamp when mismatched (especially for Sent Items).
+  - Added `MigrationEngine._repair_sent_dates()` and `--fix-sent-dates` (also included automatically in `--backfill-extras`) to scan Exchange Sent Items metadata and patch mismatched M365 Primary + Online Archive Sent Items timestamps in-place without re-uploading emails.
+- **Verification:** `compileall` and `test_v1_6_21_sent_dates.py` (3/3 tests passed).
+
+---
+
 ## [v1.6.20] - 2026-11-28 19:13
 ### Retry Graph `$batch` 429 Subfolders, Honest M365 Shortfall Display & Lazy EWS Import (`core/inventory_sync.py`, `dashboard.py`)
 - **Why Added:** Live testing showed two edge cases when inspecting completed vs active mailboxes:

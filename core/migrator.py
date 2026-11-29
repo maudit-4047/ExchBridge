@@ -2159,6 +2159,108 @@ class MigrationEngine:
         except Exception as e:
             print(f"   [Notice] Mailbox settings/permissions sync skipped: {e}")
 
+    def _repair_sent_dates(
+        self,
+        source_acc,
+        target_id: str,
+        summary: dict,
+        dry_run: bool = False,
+        out_fn=print,
+        user_label: str = "",
+    ):
+        """
+        Repairs Sent Items timestamps on already-migrated M365 messages (Primary + Online Archive)
+        where Graph importMime stamped migration time instead of the original EWS sent date.
+        Matches by normalized internetMessageId first, then subject fallback.
+        """
+        tag = f"[{user_label}] " if user_label else ""
+        sent_folder = getattr(source_acc, "sent", None)
+        if not sent_folder:
+            return
+
+        out_fn(f"{tag}[*] Scanning Exchange 'Sent Items' timestamps for date repair...")
+        ews_by_msgid: dict[str, str] = {}
+        ews_by_subj: dict[str, str] = {}
+        try:
+            for item in sent_folder.all().only("id", "message_id", "subject", "datetime_sent", "datetime_received"):
+                dt = getattr(item, "datetime_sent", None) or getattr(item, "datetime_received", None)
+                if not dt:
+                    continue
+                iso_dt = self.messages._to_utc_iso(dt)
+                mid = str(getattr(item, "message_id", "") or "").strip().lower().strip("<>")
+                if mid and mid not in ews_by_msgid:
+                    ews_by_msgid[mid] = iso_dt
+                subj = str(getattr(item, "subject", "") or "").strip().lower()
+                if subj and subj not in ews_by_subj:
+                    ews_by_subj[subj] = iso_dt
+        except Exception as e:
+            out_fn(Fore.YELLOW + f"{tag}[WARN] Could not scan Exchange Sent Items: {e}")
+            return
+
+        if not ews_by_msgid and not ews_by_subj:
+            return
+
+        targets_to_scan = [(target_id, "sentitems", "Primary Sent Items")]
+        try:
+            arch_guid = self.archive.get_archive_mailbox_guid(target_id)
+            if arch_guid:
+                arch_user = f"MBX:{arch_guid}"
+                self.folders.preload_user_folders(arch_user)
+                arch_sent_id = self.folders.get_folder_id(arch_user, ["Sent Items"])
+                if arch_sent_id:
+                    targets_to_scan.append((arch_user, arch_sent_id, "Online Archive Sent Items"))
+        except Exception:
+            pass
+
+        to_patch: list[tuple[str, str, str]] = []
+        scanned = 0
+        for m365_user, folder_id, label in targets_to_scan:
+            try:
+                msgs = self.messages.list_folder_messages_with_dates(m365_user, folder_id)
+            except Exception as e:
+                out_fn(Fore.YELLOW + f"{tag}[WARN] Failed listing {label}: {e}")
+                continue
+
+            for m in msgs:
+                scanned += 1
+                msg_id = m.get("id")
+                if not msg_id:
+                    continue
+                mid = str(m.get("internetMessageId") or "").strip().lower().strip("<>")
+                subj = str(m.get("subject") or "").strip().lower()
+                ews_iso = ews_by_msgid.get(mid) or ews_by_subj.get(subj)
+                if not ews_iso:
+                    continue
+                m365_iso = m.get("sentDateTime") or m.get("receivedDateTime")
+                if self.messages._dates_differ(m365_iso, ews_iso):
+                    to_patch.append((m365_user, msg_id, ews_iso))
+
+        summary["sent_dates_scanned"] = scanned
+        summary["sent_dates_fixed"] = 0
+        summary["sent_dates_errors"] = 0
+
+        if not to_patch:
+            out_fn(f"{tag}[OK] Sent Items timestamps already accurate ({scanned:,} checked).")
+            return
+
+        if dry_run:
+            summary["sent_dates_fixed"] = len(to_patch)
+            out_fn(Fore.YELLOW + f"{tag}[DRY RUN] Would repair {len(to_patch):,} / {scanned:,} Sent Items timestamps.")
+            return
+
+        out_fn(f"{tag}[*] Repairing {len(to_patch):,} / {scanned:,} Sent Items timestamps in M365...")
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        with ThreadPoolExecutor(max_workers=min(4, max(1, Config.WORKERS_PER_MAILBOX))) as pool:
+            futs = [pool.submit(self.messages.patch_message_dates, u, mid, iso_dt) for u, mid, iso_dt in to_patch]
+            for f in as_completed(futs):
+                try:
+                    f.result()
+                    summary["sent_dates_fixed"] += 1
+                except Exception:
+                    summary["sent_dates_errors"] += 1
+
+        out_fn(Fore.GREEN + f"{tag}[OK] Sent Items timestamps repaired: {summary['sent_dates_fixed']:,} fixed, {summary['sent_dates_errors']:,} errors.")
+
     def backfill_extras(
         self,
         source_email: str,
@@ -2168,6 +2270,7 @@ class MigrationEngine:
         dry_run: bool = False,
         slot_position: int = None,
         use_impersonation: bool = False,
+        sent_dates_only: bool = False,
     ):
         """
         Backfills Master Category colors, Calendar/Contact categories + recurrence + sub-folders,
@@ -2225,31 +2328,38 @@ class MigrationEngine:
             "send_on_behalf_synced": 0,
             "aliases_synced": 0,
             "forwarding_to": None,
+            "sent_dates_scanned": 0,
+            "sent_dates_fixed": 0,
+            "sent_dates_errors": 0,
         }
 
         if not dry_run:
             self.folders.preload_user_folders(target_id)
 
-        ews_id_to_parts = self._collect_ews_folder_map(source_acc)
-        self._sync_master_categories(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag)
-        if Config.MIGRATE_CALENDARS:
-            self._sync_calendar(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
-        if Config.MIGRATE_CONTACTS:
-            self._sync_contacts(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
-        if Config.MIGRATE_TASKS:
-            self._sync_tasks(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
-        if Config.MIGRATE_NOTES:
-            self._sync_notes(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
-        self._sync_mailbox_settings(source_acc, target_id, target_email, summary=summary, dry_run=dry_run, ews_id_to_parts=ews_id_to_parts, backfill=True)
+        self._repair_sent_dates(source_acc, target_id, summary, dry_run=dry_run, out_fn=out, user_label=user_tag)
+        if not sent_dates_only:
+            ews_id_to_parts = self._collect_ews_folder_map(source_acc)
+            self._sync_master_categories(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag)
+            if Config.MIGRATE_CALENDARS:
+                self._sync_calendar(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
+            if Config.MIGRATE_CONTACTS:
+                self._sync_contacts(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
+            if Config.MIGRATE_TASKS:
+                self._sync_tasks(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
+            if Config.MIGRATE_NOTES:
+                self._sync_notes(source_acc, target_id, summary, dry_run=dry_run, slot_position=slot_position, user_label=user_tag, backfill=True)
+            self._sync_mailbox_settings(source_acc, target_id, target_email, summary=summary, dry_run=dry_run, ews_id_to_parts=ews_id_to_parts, backfill=True)
 
         elapsed_sec = int(time.time() - start_time)
         out(f"\n[OK] Backfill complete for {display_name or source_email} in {elapsed_sec}s:")
-        out(f"     Master Categories : {summary['master_categories_synced']:,}")
-        out(f"     Calendar Patched  : {summary['calendar_migrated']:,} (Unchanged: {summary['calendar_skipped']:,})")
-        out(f"     Contacts Patched  : {summary['contacts_migrated']:,} (Unchanged: {summary['contacts_skipped']:,})")
-        out(f"     Tasks Synced      : {summary['tasks_migrated']:,} (Unchanged: {summary['tasks_skipped']:,})")
-        out(f"     Notes Synced      : {summary['notes_migrated']:,} (Unchanged: {summary['notes_skipped']:,})")
-        out(f"     Rules Synced      : {summary['rules_migrated']:,}")
+        out(f"     Sent Dates Fixed  : {summary['sent_dates_fixed']:,} (Scanned: {summary['sent_dates_scanned']:,}, Errors: {summary['sent_dates_errors']:,})")
+        if not sent_dates_only:
+            out(f"     Master Categories : {summary['master_categories_synced']:,}")
+            out(f"     Calendar Patched  : {summary['calendar_migrated']:,} (Unchanged: {summary['calendar_skipped']:,})")
+            out(f"     Contacts Patched  : {summary['contacts_migrated']:,} (Unchanged: {summary['contacts_skipped']:,})")
+            out(f"     Tasks Synced      : {summary['tasks_migrated']:,} (Unchanged: {summary['tasks_skipped']:,})")
+            out(f"     Notes Synced      : {summary['notes_migrated']:,} (Unchanged: {summary['notes_skipped']:,})")
+            out(f"     Rules Synced      : {summary['rules_migrated']:,}")
         if hasattr(self.db, "close_connections"):
             try:
                 db_p = self.db.get_db_path(target_id, create_if_missing=False)

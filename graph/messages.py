@@ -260,10 +260,10 @@ class MessageManager:
         created_msg = res.json() if res.content else {}
         msg_id = created_msg.get("id") or "migrated-item"
 
-        # Trick 3: Read/Unread State Synchronization
-        # Skip second PATCH call if message is in Sent Items.
-        # In M365, Sent Items never shows unread counters, so skipping the second PATCH call
-        # saves tens of thousands of redundant HTTP requests and eliminates 503/504 cloud gateway timeouts.
+        # Trick 3: Read/Unread State & Sent Items Timestamp Synchronization
+        # Graph /beta importMime preserves Received: headers for Inbox mail, but Sent Items
+        # lack Received: headers (only Date:), causing M365 to stamp migration time on
+        # sentDateTime/receivedDateTime unless MAPI 0x0E06/0x0039 are patched.
         folder_name = ""
         if item_obj:
             folder_obj = getattr(item_obj, 'folder', None)
@@ -271,13 +271,45 @@ class MessageManager:
                 folder_name = str(getattr(folder_obj, 'name', '') or '').lower()
 
         is_sent_folder = "sent" in folder_name
+        need_is_read = (
+            not is_sent_folder
+            and item_obj
+            and getattr(item_obj, 'is_read', False) is True
+            and not created_msg.get("isRead", False)
+        )
 
-        if not is_sent_folder and item_obj and getattr(item_obj, 'is_read', False) is True and not created_msg.get("isRead", False):
-            if is_read_queue is not None and not str(target_user).startswith("MBX:"):
+        iso_date = None
+        if item_obj:
+            dt = (
+                (getattr(item_obj, 'datetime_sent', None) or getattr(item_obj, 'datetime_received', None))
+                if is_sent_folder
+                else (getattr(item_obj, 'datetime_received', None) or getattr(item_obj, 'datetime_sent', None))
+            )
+            if dt:
+                iso_date = self._to_utc_iso(dt)
+
+        need_date_patch = False
+        if iso_date and msg_id != "migrated-item":
+            if is_sent_folder:
+                need_date_patch = self._dates_differ(created_msg.get("sentDateTime") or created_msg.get("receivedDateTime"), iso_date)
+            else:
+                created_dt = created_msg.get("receivedDateTime") or created_msg.get("sentDateTime")
+                if created_dt and self._dates_differ(created_dt, iso_date):
+                    need_date_patch = True
+
+        if need_is_read or need_date_patch:
+            if need_is_read and not need_date_patch and is_read_queue is not None and not str(target_user).startswith("MBX:"):
                 is_read_queue.add(target_user, msg_id)
             else:
                 try:
-                    patch_body = {"isRead": True}
+                    patch_body = {}
+                    if need_is_read:
+                        patch_body["isRead"] = True
+                    if need_date_patch:
+                        patch_body["singleValueExtendedProperties"] = [
+                            {"id": "SystemTime 0x0E06", "value": iso_date},
+                            {"id": "SystemTime 0x0039", "value": iso_date},
+                        ]
                     patch_url = f"{self._api_base(target_user)}/users/{target_user}/messages/{msg_id}"
                     patch_headers = self.auth.get_headers(content_type="application/json")
                     self._execute_with_retry(lambda: self.session.patch(patch_url, headers=patch_headers, json=patch_body), headers=patch_headers)
@@ -286,6 +318,65 @@ class MessageManager:
                     pass
 
         return msg_id
+
+    @staticmethod
+    def _to_utc_iso(dt) -> str:
+        from datetime import timezone
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _dates_differ(m365_iso: str | None, ews_iso: str) -> bool:
+        """Returns True if m365_iso is missing or differs from ews_iso by more than 12 hours."""
+        if not m365_iso or not ews_iso:
+            return bool(ews_iso)
+        try:
+            from datetime import datetime, timezone
+            m_dt = datetime.fromisoformat(str(m365_iso).replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(str(ews_iso).replace("Z", "+00:00"))
+            if m_dt.tzinfo is None:
+                m_dt = m_dt.replace(tzinfo=timezone.utc)
+            if e_dt.tzinfo is None:
+                e_dt = e_dt.replace(tzinfo=timezone.utc)
+            return abs((m_dt - e_dt).total_seconds()) > 43200
+        except Exception:
+            return str(m365_iso)[:10] != str(ews_iso)[:10]
+
+    def list_folder_messages_with_dates(self, target_user: str, folder_id: str) -> list[dict]:
+        """Lists messages in a target M365 folder with id, internetMessageId, subject, and timestamps."""
+        api_base = self._api_base(target_user)
+        headers = self.auth.get_headers()
+        next_url = (
+            f"{api_base}/users/{target_user}/mailFolders/{folder_id}/messages"
+            "?$select=id,internetMessageId,subject,sentDateTime,receivedDateTime&$top=200"
+        )
+        items = []
+        while next_url:
+            res = self._execute_with_retry(
+                lambda u=next_url: self.session.get(u, headers=headers, timeout=60),
+                headers=headers,
+            )
+            data = res.json() if res.content else {}
+            items.extend(data.get("value", []))
+            next_url = data.get("@odata.nextLink")
+        return items
+
+    def patch_message_dates(self, target_user: str, msg_id: str, iso_date: str) -> None:
+        """Patches MAPI 0x0E06 (delivery time) and 0x0039 (client submit time) on an existing M365 message."""
+        api_base = self._api_base(target_user)
+        patch_url = f"{api_base}/users/{target_user}/messages/{msg_id}"
+        patch_headers = self.auth.get_headers(content_type="application/json")
+        patch_body = {
+            "singleValueExtendedProperties": [
+                {"id": "SystemTime 0x0E06", "value": iso_date},
+                {"id": "SystemTime 0x0039", "value": iso_date},
+            ]
+        }
+        self._execute_with_retry(
+            lambda: self.session.patch(patch_url, headers=patch_headers, json=patch_body, timeout=60),
+            headers=patch_headers,
+        )
 
     def import_mime_legacy(self, target_user: str, target_folder_id: str, mime_bytes: bytes, item_obj=None) -> str:
         """
