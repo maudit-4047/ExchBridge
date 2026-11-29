@@ -291,10 +291,14 @@ class MessageManager:
         need_date_patch = False
         if iso_date and msg_id != "migrated-item":
             if is_sent_folder:
-                need_date_patch = self._dates_differ(created_msg.get("sentDateTime") or created_msg.get("receivedDateTime"), iso_date)
+                need_date_patch = (
+                    self._dates_differ(created_msg.get("sentDateTime"), iso_date)
+                    or self._dates_differ(created_msg.get("receivedDateTime"), iso_date)
+                )
             else:
-                created_dt = created_msg.get("receivedDateTime") or created_msg.get("sentDateTime")
-                if created_dt and self._dates_differ(created_dt, iso_date):
+                recv_dt = created_msg.get("receivedDateTime")
+                sent_dt = created_msg.get("sentDateTime")
+                if self._dates_differ(recv_dt, iso_date) or (sent_dt and self._dates_differ(sent_dt, iso_date)):
                     need_date_patch = True
 
         if need_is_read or need_date_patch:
@@ -321,10 +325,12 @@ class MessageManager:
 
     @staticmethod
     def _to_utc_iso(dt) -> str:
-        from datetime import timezone
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        from datetime import datetime, timezone
+        offset = dt.utcoffset() if dt.tzinfo is not None else None
+        plain = datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, tzinfo=timezone.utc)
+        if offset:
+            plain = plain - offset
+        return plain.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     @staticmethod
     def _dates_differ(m365_iso: str | None, ews_iso: str) -> bool:
@@ -342,6 +348,34 @@ class MessageManager:
             return abs((m_dt - e_dt).total_seconds()) > 43200
         except Exception:
             return str(m365_iso)[:10] != str(ews_iso)[:10]
+
+    def list_folder_tree_ids(self, target_user: str, root_folder_id: str, label_prefix: str = "Sent Items") -> list[tuple[str, str]]:
+        """Returns [(folder_id, label), ...] for root_folder_id and all descendant childFolders."""
+        api_base = self._api_base(target_user)
+        headers = self.auth.get_headers()
+        result = [(root_folder_id, label_prefix)]
+        queue = [(root_folder_id, label_prefix)]
+        while queue:
+            fid, lbl = queue.pop(0)
+            next_url = f"{api_base}/users/{target_user}/mailFolders/{fid}/childFolders?$select=id,displayName&$top=100"
+            while next_url:
+                try:
+                    res = self._execute_with_retry(
+                        lambda u=next_url: self.session.get(u, headers=headers, timeout=60),
+                        headers=headers,
+                    )
+                    data = res.json() if res.content else {}
+                except Exception:
+                    break
+                for ch in data.get("value", []):
+                    cid = ch.get("id")
+                    cname = ch.get("displayName") or cid
+                    if cid:
+                        clbl = f"{lbl} / {cname}"
+                        result.append((cid, clbl))
+                        queue.append((cid, clbl))
+                next_url = data.get("@odata.nextLink")
+        return result
 
     def list_folder_messages_with_dates(self, target_user: str, folder_id: str) -> list[dict]:
         """Lists messages in a target M365 folder with id, internetMessageId, subject, and timestamps."""

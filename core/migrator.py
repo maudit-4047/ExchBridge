@@ -2178,21 +2178,28 @@ class MigrationEngine:
         if not sent_folder:
             return
 
-        out_fn(f"{tag}[*] Scanning Exchange 'Sent Items' timestamps for date repair...")
+        out_fn(f"{tag}[*] Scanning Exchange 'Sent Items' (including subfolders) for date repair...")
         ews_by_msgid: dict[str, str] = {}
         ews_by_subj: dict[str, str] = {}
         try:
-            for item in sent_folder.all().only("id", "message_id", "subject", "datetime_sent", "datetime_received"):
-                dt = getattr(item, "datetime_sent", None) or getattr(item, "datetime_received", None)
-                if not dt:
-                    continue
-                iso_dt = self.messages._to_utc_iso(dt)
-                mid = str(getattr(item, "message_id", "") or "").strip().lower().strip("<>")
-                if mid and mid not in ews_by_msgid:
-                    ews_by_msgid[mid] = iso_dt
-                subj = str(getattr(item, "subject", "") or "").strip().lower()
-                if subj and subj not in ews_by_subj:
-                    ews_by_subj[subj] = iso_dt
+            sent_folders = [sent_folder]
+            if hasattr(sent_folder, "walk"):
+                try:
+                    sent_folders.extend(list(sent_folder.walk()))
+                except Exception:
+                    pass
+            for sf in sent_folders:
+                for item in sf.all().only("id", "message_id", "subject", "datetime_sent", "datetime_received"):
+                    dt = getattr(item, "datetime_sent", None) or getattr(item, "datetime_received", None)
+                    if not dt:
+                        continue
+                    iso_dt = self.messages._to_utc_iso(dt)
+                    mid = str(getattr(item, "message_id", "") or "").strip().lower().strip("<>")
+                    if mid and mid not in ews_by_msgid:
+                        ews_by_msgid[mid] = iso_dt
+                    subj = str(getattr(item, "subject", "") or "").strip().lower()
+                    if subj and subj not in ews_by_subj:
+                        ews_by_subj[subj] = iso_dt
         except Exception as e:
             out_fn(Fore.YELLOW + f"{tag}[WARN] Could not scan Exchange Sent Items: {e}")
             return
@@ -2200,7 +2207,12 @@ class MigrationEngine:
         if not ews_by_msgid and not ews_by_subj:
             return
 
-        targets_to_scan = [(target_id, "sentitems", "Primary Sent Items")]
+        targets_to_scan = []
+        if hasattr(self.messages, "list_folder_tree_ids"):
+            for fid, lbl in self.messages.list_folder_tree_ids(target_id, "sentitems", "Primary Sent Items"):
+                targets_to_scan.append((target_id, fid, lbl))
+        else:
+            targets_to_scan.append((target_id, "sentitems", "Primary Sent Items"))
         try:
             arch_guid = self.archive.get_archive_mailbox_guid(target_id)
             if arch_guid:
@@ -2208,7 +2220,11 @@ class MigrationEngine:
                 self.folders.preload_user_folders(arch_user)
                 arch_sent_id = self.folders.get_folder_id(arch_user, ["Sent Items"])
                 if arch_sent_id:
-                    targets_to_scan.append((arch_user, arch_sent_id, "Online Archive Sent Items"))
+                    if hasattr(self.messages, "list_folder_tree_ids"):
+                        for fid, lbl in self.messages.list_folder_tree_ids(arch_user, arch_sent_id, "Online Archive Sent Items"):
+                            targets_to_scan.append((arch_user, fid, lbl))
+                    else:
+                        targets_to_scan.append((arch_user, arch_sent_id, "Online Archive Sent Items"))
         except Exception:
             pass
 
@@ -2231,8 +2247,10 @@ class MigrationEngine:
                 ews_iso = ews_by_msgid.get(mid) or ews_by_subj.get(subj)
                 if not ews_iso:
                     continue
-                m365_iso = m.get("sentDateTime") or m.get("receivedDateTime")
-                if self.messages._dates_differ(m365_iso, ews_iso):
+                if (
+                    self.messages._dates_differ(m.get("sentDateTime"), ews_iso)
+                    or self.messages._dates_differ(m.get("receivedDateTime"), ews_iso)
+                ):
                     to_patch.append((m365_user, msg_id, ews_iso))
 
         summary["sent_dates_scanned"] = scanned
