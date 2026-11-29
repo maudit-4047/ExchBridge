@@ -1,0 +1,86 @@
+# ===============================================
+# Environment & Secrets (NEVER COMMIT)
+# ===============================================
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+
+# ===============================================
+# SQLite Databases & Migration State
+# ===============================================
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+db/*.db
+db/mailboxes/
+!db/state_db.py
+
+# ===============================================
+# Python Cache & Bytecode
+# ===============================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ===============================================
+# Virtual Environments
+# ===============================================
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# ===============================================
+# Logs & Temporary Files
+# ===============================================
+logs/
+*.log
+ad_inventory.csv
+source_inventory.csv
+m365_live_stats.json
+post_migration_tasks/*.ps1
+!post_migration_tasks/.gitkeep
+
+# ===============================================
+# Archives & Compressed Files
+# ===============================================
+*.zip
+*.tar.gz
+*.rar
+*.7z
+
+# ===============================================
+# IDE & OS Artifacts
+# ===============================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store

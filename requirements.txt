@@ -1,0 +1,10 @@
+# Exchange & Microsoft Graph Migration Dependencies
+exchangelib>=5.4.0
+msal>=1.31.0
+requests>=2.32.0
+python-dotenv>=1.0.1
+pydantic>=2.7.0
+tqdm>=4.66.0
+tenacity>=8.3.0
+colorama>=0.4.6
+cryptography>=42.0.0
