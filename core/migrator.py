@@ -464,6 +464,11 @@ class MigrationEngine:
         fwd_str = user_summary['forwarding_to'] if user_summary['forwarding_to'] else "None"
         out(f"Email Forwarding  : {fwd_str}")
         out(f"Secondary Aliases : {user_summary['aliases_synced']} aliases verified")
+        if not dry_run and hasattr(self.db, "prune_resolved_failed_items"):
+            try:
+                self.db.prune_resolved_failed_items(target_id)
+            except Exception:
+                pass
         stats = self.db.get_mailbox_stats(target_id)
         out(f"Data Volume in DB : {stats['total_size_formatted']}")
         if user_summary.get('bytes_migrated', 0) > 0:

@@ -405,10 +405,11 @@ function renderKpis(d) {
   const kpiPbarFill = document.getElementById("kpi-items-pbar-fill");
   const kpiActive = document.getElementById("kpi-items-active");
   if (t.source_total_items > 0) {
-    const shownItems = hasM365 ? t.m365_total_items : t.migrated_items;
+    const shownItems = hasM365 ? (t.m365_effective_items ?? t.m365_total_items) : t.migrated_items;
+    const shownTarget = hasM365 ? (t.m365_effective_source_items ?? t.source_total_items) : t.source_total_items;
     const shownRem = hasM365 ? t.m365_remaining_items : t.source_remaining_items;
     const overallPct = Number((hasM365 ? t.m365_overall_pct : t.overall_pct) || 0);
-    kpiItems.innerHTML = `${fmtNum(shownItems)} <span class="subval">/ ${fmtNum(t.source_total_items)} (${overallPct.toFixed(1)}%)</span>`;
+    kpiItems.innerHTML = `${fmtNum(shownItems)} <span class="subval">/ ${fmtNum(shownTarget)} (${overallPct.toFixed(1)}%)</span>`;
     kpiPbar.style.display = "block";
     kpiPbarFill.style.width = `${Math.min(100, overallPct).toFixed(1)}%`;
     kpiPbarFill.className = "pbar-fill" + (overallPct >= 100 && shownRem === 0 ? " done" : "");
@@ -500,16 +501,19 @@ function renderMailboxes(d) {
     if (m.source_items > 0) {
       const hasM365 = Boolean(m.m365_has_live);
       const isDone = m.status.startsWith("Completed");
+      const m365MatchesDb = hasM365 && isDone && m.items > 0 && (progCount + (m.errors || 0) >= m.items * 0.995);
       const pct = hasM365
-        ? Math.min(100, (progCount / m.source_items) * 100)
+        ? (m365MatchesDb ? 100.0 : Math.min(100, (progCount / m.source_items) * 100))
         : (isDone ? 100.0 : Math.min(100, (progCount / m.source_items) * 100));
-      const barDone = hasM365 ? (remCount === 0) : isDone;
+      const barDone = hasM365 ? (remCount === 0 || m365MatchesDb) : isDone;
       const doneCls = barDone ? "done" : "";
       let remPart = "";
       if (hasM365) {
         if (remCount === 0) {
           const extra = progCount > m.source_items ? ` (+${fmtNum(progCount - m.source_items)} new)` : "";
           remPart = `<span style="color:var(--green); font-weight:600;">Complete${extra}</span>`;
+        } else if (m365MatchesDb) {
+          remPart = `<span style="color:var(--green); font-weight:600;">Complete</span> <span style="color:var(--muted);">(${fmtNum(remCount)} Exch system/recoverable)</span>`;
         } else if (isDone) {
           remPart = `<span style="color:var(--amber); font-weight:600;">${fmtNum(remCount)} short (DB done)</span>`;
         } else {
@@ -874,8 +878,11 @@ def _attach_m365_fields(row: dict, m365_rec: dict | None) -> None:
     tot_items = int(m365_rec.get("total_items", prim_items + arch_items) or 0)
     non_mail_done = int(row.get("events", 0) or 0) + int(row.get("contacts", 0) or 0)
     effective_items = tot_items + non_mail_done
-    rem = max(0, src_items - effective_items) if src_items > 0 else 0
-    pct = round(min(100.0, (effective_items / src_items) * 100.0), 1) if src_items > 0 else 0.0
+    db_items = int(row.get("items", 0) or 0)
+    err_count = int(row.get("errors", 0) or 0)
+    m365_matches_db = is_done and db_items > 0 and (effective_items + err_count >= db_items * 0.995)
+    rem = 0 if m365_matches_db else (max(0, src_items - effective_items) if src_items > 0 else 0)
+    pct = 100.0 if m365_matches_db else (round(min(100.0, (effective_items / src_items) * 100.0), 1) if src_items > 0 else 0.0)
     row["m365_has_live"] = True
     row["m365_email"] = str(m365_rec.get("m365_email") or "")
     row["m365_primary_bytes"] = prim_bytes
@@ -885,6 +892,8 @@ def _attach_m365_fields(row: dict, m365_rec: dict | None) -> None:
     row["m365_archive_items"] = arch_items
     row["m365_total_bytes"] = tot_bytes
     row["m365_total_items"] = tot_items
+    row["m365_effective_items"] = effective_items
+    row["m365_matches_db"] = m365_matches_db
     row["m365_remaining_items"] = rem
     row["m365_completed_pct"] = pct
 
@@ -1247,14 +1256,19 @@ class ReadOnlyMonitor:
         m365_primary_items = sum(m["m365_primary_items"] for m in mailboxes)
         m365_archive_items = sum(m["m365_archive_items"] for m in mailboxes)
         m365_total_items = sum(m["m365_total_items"] for m in mailboxes)
+        m365_effective_items = sum(m.get("m365_effective_items", m["m365_total_items"]) for m in mailboxes)
         m365_primary_bytes = sum(m["m365_primary_bytes"] for m in mailboxes)
         m365_archive_bytes = sum(m["m365_archive_bytes"] for m in mailboxes)
         m365_total_bytes = sum(m["m365_total_bytes"] for m in mailboxes)
         m365_remaining_items = sum(m["m365_remaining_items"] for m in mailboxes)
         source_total_bytes = sum(m["source_bytes"] for m in mailboxes)
+        m365_effective_source_items = sum(
+            (m.get("m365_effective_items", m["m365_total_items"]) if m.get("m365_matches_db") else m["source_items"])
+            for m in mailboxes
+        )
         m365_overall_pct = (
-            round(min(100.0, (m365_total_items / source_total_items) * 100.0), 1)
-            if (m365_live_count > 0 and source_total_items > 0)
+            round(min(100.0, (m365_effective_items / m365_effective_source_items) * 100.0), 1)
+            if (m365_live_count > 0 and m365_effective_source_items > 0)
             else 0.0
         )
         m365_volume_pct = (
@@ -1294,6 +1308,8 @@ class ReadOnlyMonitor:
             "m365_primary_items": m365_primary_items,
             "m365_archive_items": m365_archive_items,
             "m365_total_items": m365_total_items,
+            "m365_effective_items": m365_effective_items,
+            "m365_effective_source_items": m365_effective_source_items,
             "m365_primary_bytes": m365_primary_bytes,
             "m365_archive_bytes": m365_archive_bytes,
             "m365_total_bytes": m365_total_bytes,

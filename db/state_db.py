@@ -370,7 +370,7 @@ class MigrationStateDB:
 
         onprem_by_alias = self._get_onprem_directory()
 
-        # Check session logs first for exact on-prem SMTP (e.g. Brent@hoardings.com.au)
+        # Check session logs first for exact on-prem SMTP (e.g. user@contoso.com)
         log_dirs = [Path("C:\\temp\\logs"), Config.DB_DIR.parent.parent / "logs"]
         guid_re = re.compile(
             r"\[" + re.escape(clean) + r"\][^\r\n]*(?:Online Archive|Target Primary Mailbox)[^\r\n]*\r?\n[^\r\n]*Connecting to EWS root container for\s+([^\s]+@[^\s]+)",
@@ -538,7 +538,7 @@ class MigrationStateDB:
                 results.append((f.name, target_db.name, "Skipped (In use or non-empty target exists)"))
         return results
 
-    def normalize_onmicrosoft_dbs(self, custom_domain: str = "hoardings.com.au") -> list:
+    def normalize_onmicrosoft_dbs(self, custom_domain: str = "") -> list:
         """
         Converts <user>@*.onmicrosoft.com.db files to <user>@<custom_domain>.db, removing
         any 0-row placeholder target files while preserving target_guid inside sync_metadata.
@@ -787,6 +787,23 @@ class MigrationStateDB:
             cur = conn.cursor()
             cur.execute("SELECT source_item_id, item_type, subject, error_message, last_attempted FROM failed_items ORDER BY last_attempted DESC")
             return cur.fetchall()
+
+    def prune_resolved_failed_items(self, user_identifier: str = None, user_email: str = None) -> int:
+        """Removes failed_items entries whose source_item_id is already recorded in migrated_items."""
+        uid = user_identifier or user_email
+        db_path = self.get_db_path(uid, create_if_missing=False)
+        if not db_path or not db_path.exists():
+            return 0
+        with self.lock_for_db(db_path):
+            conn = self._get_conn(db_path)
+            cur = conn.cursor()
+            cur.execute(
+                "DELETE FROM failed_items WHERE source_item_id IN (SELECT source_item_id FROM migrated_items)"
+            )
+            removed = cur.rowcount or 0
+            if removed:
+                conn.commit()
+            return removed
 
     def get_folder_mapping(self, user_identifier: str = None, folder_path: str = None, is_archive: bool = False, user_email: str = None):
         """Retrieves cached target Graph folder ID for a source folder path."""
