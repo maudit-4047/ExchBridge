@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timezone
 from email.message import EmailMessage
 from email.parser import HeaderParser
+from email.policy import SMTP
 from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -118,7 +119,7 @@ def _build_pst_mime(msg, is_sent_folder: bool) -> tuple[bytes, object, object, s
     raw_headers = _safe_call(msg, "get_transport_headers", "") or ""
     parsed_hdrs = HeaderParser().parsestr(raw_headers) if raw_headers else None
 
-    email_msg = EmailMessage()
+    email_msg = EmailMessage(policy=SMTP)
 
     if parsed_hdrs:
         for h_name in _PRESERVE_HEADERS:
@@ -163,10 +164,10 @@ def _build_pst_mime(msg, is_sent_folder: bool) -> tuple[bytes, object, object, s
     html_body = _decode_bytes(_safe_call(msg, "get_html_body", None))
 
     if html_body:
-        email_msg.set_content(plain_body or " ")
-        email_msg.add_alternative(html_body, subtype="html")
+        email_msg.set_content(plain_body or " ", cte="base64")
+        email_msg.add_alternative(html_body, subtype="html", cte="base64")
     else:
-        email_msg.set_content(plain_body or "")
+        email_msg.set_content(plain_body or "", cte="base64")
 
     num_att = _safe_call(msg, "get_number_of_attachments", 0) or 0
     for idx in range(num_att):
