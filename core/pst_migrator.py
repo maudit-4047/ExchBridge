@@ -86,7 +86,7 @@ def _decode_bytes(val) -> str:
     try:
         return val.decode("utf-8")
     except Exception:
-        return val.decode("latin-1", errors="replace")
+        return val.decode("cp1252", errors="replace")
 
 
 def _safe_call(obj, method_name: str, default=None):
