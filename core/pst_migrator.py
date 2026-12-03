@@ -249,9 +249,11 @@ class PSTMigrator:
             upload_target = archive_mbx
 
         for pst_path in pst_files:
+            pst_root_folder = pst_path.stem
             print(f"\n==================================================")
             print(f"PST MIGRATION: {pst_path.name} -> {primary_smtp} ({target_guid})")
             print(f"[*] Destination : {'ONLINE ARCHIVE (' + upload_target + ')' if target_archive else 'PRIMARY MAILBOX'}")
+            print(f"[*] Root Folder : {pst_root_folder}")
             print(f"[*] Ingestion   : GRAPH BETA importMime (Zero-Draft + Date Fix)")
             print(f"[*] File Size   : {pst_path.stat().st_size / (1024 * 1024):.2f} MB")
             print(f"==================================================")
@@ -265,7 +267,7 @@ class PSTMigrator:
                 root_folder,
                 target_guid,
                 upload_target,
-                [],
+                [pst_root_folder],
                 target_archive,
                 dry_run,
                 pst_path.name,
