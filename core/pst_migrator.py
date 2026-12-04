@@ -260,21 +260,31 @@ class PSTMigrator:
             print(f"==================================================")
 
             pst = pypff.file()
-            pst.open(str(pst_path))
-            root_folder = pst.get_root_folder()
+            try:
+                pst.open(str(pst_path))
+            except Exception as open_err:
+                print(f"[ERROR] Cannot open '{pst_path.name}': {open_err}")
+                print("   -> Check for incomplete download (.aria2), run SCANPST.EXE, or re-copy via robocopy /Z.\n")
+                continue
 
-            summary = {"migrated": 0, "skipped": 0, "errors": 0}
-            self._walk_pst_folder(
-                root_folder,
-                target_guid,
-                upload_target,
-                [pst_root_folder],
-                target_archive,
-                dry_run,
-                pst_path.name,
-                summary,
-            )
-            pst.close()
+            try:
+                root_folder = pst.get_root_folder()
+                summary = {"migrated": 0, "skipped": 0, "errors": 0}
+                self._walk_pst_folder(
+                    root_folder,
+                    target_guid,
+                    upload_target,
+                    [pst_root_folder],
+                    target_archive,
+                    dry_run,
+                    pst_path.name,
+                    summary,
+                )
+            finally:
+                try:
+                    pst.close()
+                except Exception:
+                    pass
 
             if not dry_run and hasattr(self.db, "prune_resolved_failed_items"):
                 try:
