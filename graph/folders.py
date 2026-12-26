@@ -260,14 +260,24 @@ class FolderManager:
                     step_id = res.json()["value"][0]["id"]
                     found = True
 
-                # If not found, create it
+                # If not found, create it (with 429 / ApplicationThrottled retry backoff)
                 if not found:
                     create_payload = {"displayName": folder_name}
-                    create_res = requests.post(
-                        f"{list_url}?includeHiddenFolders=true",
-                        headers=headers,
-                        json=create_payload
-                    )
+                    import time as _t
+                    for _attempt in range(12):
+                        create_res = requests.post(
+                            f"{list_url}?includeHiddenFolders=true",
+                            headers=headers,
+                            json=create_payload
+                        )
+                        if create_res.status_code not in (429, 503, 504) and "ApplicationThrottled" not in create_res.text:
+                            break
+                        try:
+                            _wait = int(float(create_res.headers.get("Retry-After") or min(10 * (_attempt + 1), 60)))
+                        except Exception:
+                            _wait = min(10 * (_attempt + 1), 60)
+                        print(f"      [WAIT] Folder create '{folder_name}' throttled ({create_res.status_code}), retrying {_attempt + 1}/12 in {_wait}s...")
+                        _t.sleep(_wait)
                     if create_res.status_code in (200, 201):
                         step_id = create_res.json()["id"]
                     elif create_res.status_code == 409 or "ErrorFolderExists" in create_res.text:
