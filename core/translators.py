@@ -1,4 +1,30 @@
+import html
+import re
 import xml.etree.ElementTree as ET
+
+
+def _html_to_plain_text(raw: str) -> str:
+    """Convert Exchange HTML/RTF-converted body text into clean plain text for Graph personalNotes."""
+    if not raw:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if not re.search(r"<[a-zA-Z!/][^>]*>", text):
+        return html.unescape(text).strip()
+
+    # Strip head, style, script, and HTML comments
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<(head|style|script)\b[^>]*>.*?</\1>", "", text, flags=re.I | re.S)
+    # Convert block/line tags into newlines before stripping remaining tags
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</?(p|div|tr|li|h[1-6])\b[^>]*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text).replace("\xa0", " ")
+    # Normalize whitespace per line and collapse excessive blank lines
+    lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return out
 
 
 _MONTH_MAP = {
@@ -277,8 +303,12 @@ def build_contact_data_from_ews(item) -> dict:
     home_phones = []
     for p in getattr(item, "phone_numbers", None) or []:
         label = getattr(p, "label", "") or getattr(p, "type", "")
-        p_num = getattr(p, "phone_number", "") or getattr(p, "number", "") or (str(p) if str(p) != "None" else "")
-        if not p_num:
+        if isinstance(p, str):
+            p_num = p.strip()
+        else:
+            raw_num = getattr(p, "phone_number", None) or getattr(p, "number", None) or ""
+            p_num = str(raw_num).strip()
+        if not p_num or p_num.lower() == "none" or p_num.startswith("PhoneNumber("):
             continue
         if label in ("MobilePhone", "CellPhone", "Mobile"):
             mobile_phone = p_num
@@ -297,9 +327,9 @@ def build_contact_data_from_ews(item) -> dict:
             emails.append(em)
 
     notes = ""
-    body_val = getattr(item, "body", None) or getattr(item, "notes", None) or getattr(item, "text_body", None)
+    body_val = getattr(item, "text_body", None) or getattr(item, "notes", None) or getattr(item, "body", None)
     if body_val:
-        notes = str(body_val).strip()
+        notes = _html_to_plain_text(str(body_val))
 
     extra_phones = business_phones[2:] + home_phones[2:]
     if extra_phones:
