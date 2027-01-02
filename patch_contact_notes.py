@@ -74,6 +74,10 @@ def _index_m365_contacts(contacts: list[dict]) -> dict:
     return index
 
 
+def _norm_ws(text: str) -> str:
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _looks_truncated_or_html(text: str) -> bool:
     if not text:
         return False
@@ -87,18 +91,26 @@ def main():
     ap.add_argument("--source", required=True, help="On-prem Exchange mailbox SMTP address")
     ap.add_argument("--target", default="", help="Target M365 mailbox (defaults to --source)")
     ap.add_argument("--only-name", default="", help="Optional case-insensitive displayName substring filter")
-    ap.add_argument("--apply", action="store_true", help="Actually PATCH M365 (default is dry-run)")
+    ap.add_argument("--only-note", default="", help="Optional case-insensitive personalNotes substring filter")
+    ap.add_argument("--max-patches", type=int, default=0, help="Stop early after this many matches (0 = scan all)")
+    ap.add_argument("--create-missing", action="store_true", help="Also CREATE contacts missing from M365 (batched 20 at a time)")
+    ap.add_argument("--apply", action="store_true", help="Actually write to M365 (default is dry-run)")
     args = ap.parse_args()
 
     source = args.source.strip()
     target = (args.target or source).strip()
     only_sub = args.only_name.strip().lower()
+    only_note = args.only_note.strip().lower()
+    max_patches = args.max_patches
+    create_missing = args.create_missing
     mode = "APPLY" if args.apply else "DRY-RUN"
 
     print(f"=== Contact personalNotes Backfill [{mode}] ===")
     print(f"Source (EWS): {source}  ->  Target (Graph): {target}")
     if only_sub:
         print(f"Filter: displayName contains '{args.only_name}'")
+    if only_note:
+        print(f"Filter: personalNotes contains '{args.only_note}'")
 
     onprem = OnPremExchangeAuth()
     acc = _connect_mailbox(onprem, source)
@@ -109,6 +121,7 @@ def main():
     total_matched = 0
     total_needs_patch = 0
     total_patched = 0
+    total_created = 0
     total_unmatched = 0
     total_errors = 0
 
@@ -132,9 +145,31 @@ def main():
             print(f"[WARN] Could not read EWS folder '{folder_label}': {e}")
             continue
 
+        checked_in_folder = 0
+        create_batch = []
+
+        def _flush_create():
+            nonlocal total_created, total_errors
+            if not create_batch:
+                return
+            if args.apply:
+                results = cm.create_contacts_batch(target, create_batch, folder_id=folder_id)
+                for orig_id, created_id, err in results:
+                    if created_id and not err:
+                        total_created += 1
+                    else:
+                        total_errors += 1
+                        print(f"   [ERR] Create failed ({orig_id}): {err}", flush=True)
+            else:
+                total_created += len(create_batch)
+            create_batch.clear()
+
         for item in ews_items:
             if not isinstance(item, (Contact, DistributionList)):
                 continue
+            checked_in_folder += 1
+            if checked_in_folder % 250 == 0:
+                print(f"[PROGRESS] {folder_label}: {checked_in_folder} scanned | {total_patched} patched | {total_created} created | {total_errors} errors", flush=True)
             try:
                 data = build_contact_data_from_ews(item)
             except Exception as e:
@@ -147,7 +182,9 @@ def main():
                 continue
 
             new_notes = (data.get("personal_notes") or "").strip()
-            if not new_notes:
+            if not new_notes and not create_missing:
+                continue
+            if only_note and only_note not in new_notes.lower():
                 continue
 
             total_scanned += 1
@@ -160,7 +197,12 @@ def main():
 
             if not candidates:
                 total_unmatched += 1
-                print(f"[MISS] '{disp}' (notes={len(new_notes)} chars) — no matching M365 contact")
+                if create_missing:
+                    create_batch.append((getattr(item, "id", disp), data))
+                    if len(create_batch) >= 20:
+                        _flush_create()
+                else:
+                    print(f"[MISS] '{disp}' (notes={len(new_notes)} chars) — no matching M365 contact")
                 continue
 
             if len(candidates) > 1:
@@ -171,7 +213,7 @@ def main():
             target_c = candidates[0]
             old_notes = (target_c.get("personalNotes") or "").strip()
 
-            if old_notes == new_notes:
+            if _norm_ws(old_notes) == _norm_ws(new_notes):
                 continue
 
             total_needs_patch += 1
@@ -184,16 +226,27 @@ def main():
                 ok = cm.update_contact(target, target_c["id"], {"personalNotes": new_notes}, folder_id=folder_id)
                 if ok:
                     total_patched += 1
+                    print(f"   -> [OK] PATCHED '{disp}' ({len(new_notes)} chars)", flush=True)
                 else:
                     total_errors += 1
-                    print(f"   [ERR] Graph PATCH failed for '{disp}' ({target_c['id']})")
+                    print(f"   [ERR] Graph PATCH failed for '{disp}' ({target_c['id']})", flush=True)
+
+            if max_patches and total_needs_patch >= max_patches:
+                print(f"\n[DONE] Reached --max-patches {max_patches}; stopping early.", flush=True)
+                break
+
+        if max_patches and total_needs_patch >= max_patches:
+            _flush_create()
+            break
+        _flush_create()
 
     print("\n=== Summary ===")
-    print(f"Scanned (with notes): {total_scanned}")
+    print(f"Scanned:              {total_scanned}")
     print(f"Matched:              {total_matched}")
     print(f"Unmatched:            {total_unmatched}")
     print(f"Needs PATCH:          {total_needs_patch}")
     print(f"Patched:              {total_patched}" + (" (dry-run — re-run with --apply)" if not args.apply else ""))
+    print(f"Created (missing):    {total_created}" + (" (dry-run — re-run with --apply)" if not args.apply and create_missing else ""))
     print(f"Errors:               {total_errors}")
 
 

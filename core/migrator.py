@@ -1502,6 +1502,70 @@ class MigrationEngine:
             self.logger.debug(f"Subfolder walk for {folder_class_prefix} failed: {ex}")
         return results
 
+    def _iter_ews_folder_resilient(self, source_acc, folder_obj, label: str, display_tag: str, chunk_size: int = 25):
+        """
+        Resilient EWS folder reader that survives ErrorServerBusy throttling on Exchange 2016/2019:
+        1) Lists lightweight ItemIds (no server-side sorting).
+        2) Fetches full items in small chunks with exponential backoff on server-busy errors.
+        3) Logs per-item errors instead of aborting the whole folder.
+        """
+        backoffs = (15, 30, 60, 90)
+
+        def _is_busy(err: Exception) -> bool:
+            if isinstance(err, (ErrorServerBusy, ErrorTimeoutExpired)):
+                return True
+            msg = str(err).lower()
+            return ("server cannot service" in msg or "errorserverbusy" in msg
+                    or "try again later" in msg or "throttl" in msg or "timed out" in msg)
+
+        # Step 1: Collect lightweight (id, changekey) pairs
+        item_ids = None
+        for attempt in range(len(backoffs) + 1):
+            try:
+                qs = folder_obj.all()
+                qs.page_size = 50
+                item_ids = [
+                    (it.id, it.changekey) for it in qs.only("id", "changekey")
+                    if getattr(it, "id", None)
+                ]
+                break
+            except Exception as e:
+                if attempt < len(backoffs) and _is_busy(e):
+                    wait_s = backoffs[attempt]
+                    self.logger.warning(f"[{display_tag}] EWS busy listing '{label}' (attempt {attempt + 1}): {e} — sleeping {wait_s}s...")
+                    time.sleep(wait_s)
+                else:
+                    raise
+
+        if not item_ids:
+            return
+
+        # Step 2: Fetch full items in gentle chunks with retry
+        for i in range(0, len(item_ids), chunk_size):
+            chunk = item_ids[i:i + chunk_size]
+            fetched = None
+            for attempt in range(len(backoffs) + 1):
+                try:
+                    fetched = list(source_acc.fetch(ids=chunk))
+                    break
+                except Exception as e:
+                    if attempt < len(backoffs) and _is_busy(e):
+                        wait_s = backoffs[attempt]
+                        self.logger.warning(f"[{display_tag}] EWS busy fetching '{label}' chunk {i}-{i + len(chunk)} (attempt {attempt + 1}): {e} — sleeping {wait_s}s...")
+                        time.sleep(wait_s)
+                    else:
+                        self.logger.error(f"[{display_tag}] Failed fetching '{label}' chunk {i}-{i + len(chunk)}: {e}")
+                        fetched = []
+                        break
+
+            for obj in (fetched or []):
+                if obj is None:
+                    continue
+                if isinstance(obj, Exception):
+                    self.logger.error(f"[{display_tag}] Skipping bad item in '{label}': {obj}")
+                    continue
+                yield obj
+
     def _sync_calendar(self, source_acc, target_id: str, summary: dict, dry_run: bool, slot_position: int = None, user_label: str = None, backfill: bool = False):
         display_tag = user_label or (target_id.split('@')[0] if '@' in str(target_id) else str(target_id))
         if slot_position is not None:
@@ -1587,10 +1651,7 @@ class MigrationEngine:
                         cal_pbar.update(len(batch_items))
                         batch_items.clear()
 
-                try:
-                    events_iter = cal_folder.all().order_by('-start')
-                except Exception:
-                    events_iter = cal_folder.all()
+                events_iter = self._iter_ews_folder_resilient(source_acc, cal_folder, cal_label, display_tag, chunk_size=25)
 
                 for item in events_iter:
                     if str(getattr(item, 'type', '') or '') in ('Occurrence', 'Exception'):
@@ -1665,6 +1726,7 @@ class MigrationEngine:
                 summary["calendar_skipped"] += skipped
 
         except Exception as e:
+            self.logger.error(f"[{display_tag}] Could not access calendar: {e}")
             if slot_position is not None:
                 tqdm.write(Fore.RED + f"[{display_tag}] Could not access calendar: {e}")
             else:
@@ -1760,7 +1822,7 @@ class MigrationEngine:
                         contact_pbar.update(len(batch_items))
                         batch_items.clear()
 
-                for item in cf_obj.all():
+                for item in self._iter_ews_folder_resilient(source_acc, cf_obj, cf_label, display_tag, chunk_size=25):
                     if not backfill:
                         with self._get_user_db_lock(target_id):
                             if self.db.is_item_migrated(target_id, item.id):
@@ -1803,6 +1865,7 @@ class MigrationEngine:
                 summary["contacts_skipped"] += skipped
 
         except Exception as e:
+            self.logger.error(f"[{display_tag}] Could not access contacts: {e}")
             if slot_position is not None:
                 tqdm.write(Fore.RED + f"[{display_tag}] Could not access contacts: {e}")
             else:
