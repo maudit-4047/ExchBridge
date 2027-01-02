@@ -90,7 +90,7 @@ class ContactManager:
                 for email in contact_data["emails"] if email
             ]
         if contact_data.get("personal_notes"):
-            payload["personalNotes"] = str(contact_data["personal_notes"])[:4000]
+            payload["personalNotes"] = str(contact_data["personal_notes"])
         cats = [str(c).strip() for c in (contact_data.get("categories") or []) if str(c).strip()]
         if cats:
             payload["categories"] = cats
@@ -171,7 +171,7 @@ class ContactManager:
     def list_contacts(self, target_user: str, folder_id: str = None) -> list[dict]:
         """Lists existing contacts for backfill matching."""
         path = f"contactFolders/{folder_id}/contacts" if folder_id else "contacts"
-        url = f"{Config.GRAPH_API_BASE}/users/{target_user}/{path}?$select=id,displayName,emailAddresses,mobilePhone,categories&$top=200"
+        url = f"{Config.GRAPH_API_BASE}/users/{target_user}/{path}?$select=id,displayName,emailAddresses,mobilePhone,categories,personalNotes&$top=200"
         return paginate_graph_get(self.session, self.auth, url)
 
     def update_contact(self, target_user: str, contact_id: str, patch_payload: dict, folder_id: str = None) -> bool:
